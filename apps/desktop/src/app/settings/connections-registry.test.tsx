@@ -5,6 +5,7 @@ import { ConfirmHost } from '@/components/confirm-host'
 import type { DesktopConnectionsRegistry } from '@/global'
 import { en } from '@/i18n/en'
 import { settleConfirm } from '@/store/confirm'
+import { $connectionsRegistry, refreshConnectionsRegistry, setConnectionsRegistry } from '@/store/connections'
 import { _resetFleetRosterForTests, refreshFleetRoster } from '@/store/fleet-roster'
 import { $machineVersions } from '@/store/machine-versions'
 import { $notifications } from '@/store/notifications'
@@ -73,6 +74,7 @@ beforeEach(() => {
   // The classic page; the redesign's Manage menu is covered in its own block.
   $shellChoice.set(false)
   $machineVersions.set({})
+  $connectionsRegistry.set(null)
   checkHermesUpdate.mockImplementation(fleetCheck)
   $connection.set({
     baseUrl: 'http://homelab.lan:9119',
@@ -106,6 +108,105 @@ afterEach(() => {
 })
 
 describe('ConnectionsRegistrySection', () => {
+  it('paints saved rows during registry revalidation and follows a newer local snapshot', async () => {
+    const pending = deferred<DesktopConnectionsRegistry>()
+    const newer = { ...registry, connections: [registry.connections[0]] }
+    $connectionsRegistry.set(registry)
+    list.mockReturnValueOnce(pending.promise)
+
+    render(<ConnectionsRegistrySection />)
+
+    expect(screen.getByText('Homelab')).toBeTruthy()
+    expect(list).toHaveBeenCalledTimes(1)
+    act(() => setConnectionsRegistry(newer))
+    expect(screen.queryByText('Homelab')).toBeNull()
+    await act(async () => pending.resolve(registry))
+    expect(screen.queryByText('Homelab')).toBeNull()
+    expect($connectionsRegistry.get()).toEqual(newer)
+    expect(save).not.toHaveBeenCalled()
+  })
+
+  it('ignores a shared read started outside the panel before a change notification', async () => {
+    const outside = deferred<DesktopConnectionsRegistry>()
+    const mount = deferred<DesktopConnectionsRegistry>()
+    const replacement = deferred<DesktopConnectionsRegistry>()
+    list.mockReturnValueOnce(outside.promise).mockReturnValueOnce(mount.promise).mockReturnValueOnce(replacement.promise)
+    let changed!: () => void
+    Object.assign(window.hermesDesktop.connections!, { onChanged: (callback: () => void) => void (changed = callback) })
+    const read = refreshConnectionsRegistry()
+    render(<ConnectionsRegistrySection />)
+    act(() => changed())
+    await act(async () => {
+      outside.resolve(registry)
+      mount.resolve(registry)
+      await read
+    })
+    expect($connectionsRegistry.get()).toBeNull()
+    expect(screen.queryByText('Homelab')).toBeNull()
+    await act(async () => replacement.resolve({ ...registry, connections: [] }))
+    expect($connectionsRegistry.get()?.connections).toEqual([])
+  })
+
+  it('does not republish a pre-change snapshot while a newer list is pending', async () => {
+    const first = deferred<DesktopConnectionsRegistry>()
+    const second = deferred<DesktopConnectionsRegistry>()
+    list.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    let changed!: () => void
+    Object.assign(window.hermesDesktop.connections!, { onChanged: (callback: () => void) => void (changed = callback) })
+    render(<ConnectionsRegistrySection />)
+
+    act(() => changed())
+    await act(async () => first.resolve(registry))
+    expect(screen.queryByText('Homelab')).toBeNull()
+    expect($connectionsRegistry.get()).toBeNull()
+    await act(async () => second.resolve({ ...registry, connections: [] }))
+    expect($connectionsRegistry.get()?.connections).toEqual([])
+  })
+
+  it('does not report a stale list failure after a newer publication', async () => {
+    const first = deferred<DesktopConnectionsRegistry>()
+    list.mockReturnValueOnce(first.promise)
+    render(<ConnectionsRegistrySection />)
+    act(() => setConnectionsRegistry(registry))
+    const before = $notifications.get()
+
+    await act(async () => first.reject(new Error('superseded read')))
+    expect($notifications.get()).toEqual(before)
+    expect(screen.getByText('Homelab')).toBeTruthy()
+  })
+
+  it('discards the panel read after unmount even without a newer publication', async () => {
+    const pending = deferred<DesktopConnectionsRegistry>()
+    list.mockReturnValueOnce(pending.promise)
+    const panel = render(<ConnectionsRegistrySection />)
+
+    panel.unmount()
+    await act(async () => pending.resolve(registry))
+    expect($connectionsRegistry.get()).toBeNull()
+  })
+
+  it('shows a completed change while the initial registry read is still pending', async () => {
+    const pending = deferred<DesktopConnectionsRegistry>()
+    list.mockReturnValueOnce(pending.promise)
+    let changed!: () => void
+    const off = vi.fn()
+    Object.assign(window.hermesDesktop.connections!, {
+      onChanged: (callback: () => void) => {
+        changed = callback
+
+        return off
+      }
+    })
+    const panel = render(<ConnectionsRegistrySection />)
+
+    await act(async () => changed())
+    expect(screen.getByText('Homelab')).toBeTruthy()
+    panel.unmount()
+    expect(off).toHaveBeenCalledTimes(1)
+    await act(async () => pending.resolve({ ...registry, connections: [] }))
+    expect($connectionsRegistry.get()).toEqual(registry)
+  })
+
   it('preserves, replaces and deletes stored headers through plaintext consent without selecting a source', async () => {
     const active = $connection.get()
 

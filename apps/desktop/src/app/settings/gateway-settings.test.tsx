@@ -18,7 +18,12 @@ import { SETTING_IDS, settingElementId } from './settings-manifest'
 const cloudCopy = cloudMachinesCopy('en')
 
 const { registry, activeId, selectConnection, notifyMock, notifyErrorMock } = vi.hoisted(() => ({
-  registry: { value: null as any },
+  registry: {
+    get() {
+      return this.value
+    },
+    value: null as any
+  },
   activeId: { value: 'saved-b' },
   selectConnection: vi.fn().mockResolvedValue(undefined),
   notifyMock: vi.fn(),
@@ -51,7 +56,17 @@ vi.mock('@nanostores/react', () => ({
 vi.mock('@/store/connections', () => ({
   $connectionsRegistry: registry,
   $activeConnectionId: activeId,
-  refreshConnectionsRegistry: vi.fn().mockResolvedValue(null),
+  // The section observes the same renderer snapshot as its parent, not a
+  // private list. Publish what this test's Electron bridge actually returns.
+  refreshConnectionsRegistry: vi.fn(async () => {
+    const next = await window.hermesDesktop?.connections?.list?.()
+
+    if (next) {
+      registry.value = next
+    }
+
+    return next ?? null
+  }),
   selectConnection,
   setConnectionsRegistry: vi.fn()
 }))
@@ -167,6 +182,7 @@ describe('GatewaySettings', () => {
       const { container } = render(<GatewaySettings />)
 
       expect(await screen.findByText('Saved gateway')).toBeTruthy()
+      expect(window.hermesDesktop.connections?.list).toHaveBeenCalled()
       const overview = container.querySelector('.global-settings-overview')
       expect(overview).toBeTruthy()
       expect(within(overview as HTMLElement).getByText('Saved gateway')).toBeTruthy()

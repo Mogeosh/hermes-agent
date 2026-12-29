@@ -20,7 +20,13 @@ import {
 } from '@/lib/connection-display'
 import { triggerHaptic } from '@/lib/haptics'
 import { Globe, Loader2, Plus, RefreshCw, SearchIcon } from '@/lib/icons'
-import { $activeConnectionId, setConnectionsRegistry } from '@/store/connections'
+import {
+  $activeConnectionId,
+  $connectionsRegistry,
+  invalidateConnectionReads,
+  setConnectionsRegistry as publishRegistry,
+  refreshConnectionsRegistry
+} from '@/store/connections'
 import { refreshFleetRoster } from '@/store/fleet-roster'
 import { notify, notifyError } from '@/store/notifications'
 import { usePortalShell } from '@/store/shell-variant'
@@ -188,24 +194,52 @@ function scrollableAncestor(element: HTMLElement): HTMLElement | null {
   return null
 }
 
-/**
- * Another window, the other host (native Desktop or a Webapp tab: they share one list) or a
- * registry repair changed the list: show it without a spinner or closing an open editor.
- */
-function useRegistryChanges(
-  bridge: Window['hermesDesktop']['connections'],
-  publish: (next: DesktopConnectionsRegistry) => void
-): void {
-  useEffect(
-    () =>
-      bridge?.onChanged?.(() => {
-        void bridge
-          .list()
-          .then(publish)
-          .catch(() => undefined)
-      }),
-    [bridge, publish]
-  )
+function useRegistrySnapshot(loadFailed: string) {
+  const bridge = window.hermesDesktop?.connections
+  const registry = useStore($connectionsRegistry)
+  const [pending, setPending] = useState(true)
+
+  useEffect(() => {
+    if (!bridge) {
+      return
+    }
+
+    let pendingRead: AbortController | undefined
+    const refresh = () => {
+      // A change event invalidates the older list even before the replacement
+      // arrives. Abort publication, not the underlying Electron IPC.
+      pendingRead?.abort()
+      pendingRead = new AbortController()
+      const { signal } = pendingRead
+      const before = $connectionsRegistry.get()
+
+      void refreshConnectionsRegistry(signal)
+        .catch(error => {
+          if (!signal.aborted && $connectionsRegistry.get() === before) {
+            notifyError(error, loadFailed)
+          }
+        })
+        .finally(() => {
+          if (!signal.aborted) {
+            setPending(false)
+          }
+        })
+    }
+
+    setPending(true)
+    const off = bridge.onChanged?.(() => {
+      invalidateConnectionReads()
+      refresh()
+    })
+    refresh()
+
+    return () => {
+      pendingRead?.abort()
+      off?.()
+    }
+  }, [bridge, loadFailed])
+
+  return { bridge, registry, loading: pending && !registry }
 }
 
 function duplicateMessage(
@@ -283,8 +317,7 @@ export function ConnectionsRegistrySection({
   const pages = useSettingsPagesCopy()
   const redesign = usePortalShell()
   const activeConnectionId = useStore($activeConnectionId)
-  const [registry, setRegistry] = useState<DesktopConnectionsRegistry | null>(null)
-  const [loading, setLoading] = useState(true)
+  const { bridge, registry, loading } = useRegistrySnapshot(s.loadFailed)
   const [editor, setEditor] = useState<EditorState | null>(null)
   const [saving, setSaving] = useState(false)
   const [busyId, setBusyId] = useState<null | string>(null)
@@ -328,37 +361,8 @@ export function ConnectionsRegistrySection({
 
   remoteAuthModeRef.current = remote.credentials.authMode
 
-  const bridge = window.hermesDesktop?.connections
   const cloud = useCloudRegistryWiring(editor, s.removeConfirmDesc, registry?.connections)
   const hasLocal = Boolean(registry?.connections.some(c => c.kind === 'local'))
-
-  const publishRegistry = useCallback((next: DesktopConnectionsRegistry) => {
-    setRegistry(next)
-    setConnectionsRegistry(next)
-  }, [])
-
-  const load = useCallback(async () => {
-    if (!bridge) {
-      setLoading(false)
-
-      return
-    }
-
-    setLoading(true)
-
-    try {
-      publishRegistry(await bridge.list())
-    } catch (err) {
-      notifyError(err, s.loadFailed)
-    } finally {
-      setLoading(false)
-    }
-  }, [bridge, publishRegistry, s.loadFailed])
-
-  useEffect(() => {
-    void load()
-  }, [load])
-  useRegistryChanges(bridge, publishRegistry)
 
   const openEditor = (next: EditorState | null, saved?: DesktopRegistryConnection): void => {
     setDupeError(null)
@@ -462,16 +466,7 @@ export function ConnectionsRegistrySection({
         setSaving(false)
       }
     },
-    [
-      bridge,
-      editor,
-      remote.credentials,
-      remote.payload,
-      publishRegistry,
-      registry?.connections,
-      registry?.secureTokenStorage,
-      s
-    ]
+    [bridge, editor, remote.credentials, remote.payload, registry?.connections, registry?.secureTokenStorage, s]
   )
 
   const remove = useCallback(async () => {
@@ -483,10 +478,7 @@ export function ConnectionsRegistrySection({
     setBusyId(target.id)
 
     try {
-      await disconnectSavedConnection(target.id, {
-        activeConnectionId,
-        onRegistry: publishRegistry
-      })
+      await disconnectSavedConnection(target.id, { activeConnectionId })
 
       if (cloud.origins.has(target.id) || target.kind === 'cloud') {
         void cloud.refreshSnapshot()
@@ -497,7 +489,7 @@ export function ConnectionsRegistrySection({
       setBusyId(null)
       setRemoveTarget(null)
     }
-  }, [activeConnectionId, bridge, cloud, publishRegistry, removeTarget, s.removeFailed])
+  }, [activeConnectionId, bridge, cloud, removeTarget, s.removeFailed])
 
   const makePrimary = useCallback(
     async (id: string) => {
@@ -516,7 +508,7 @@ export function ConnectionsRegistrySection({
         setBusyId(null)
       }
     },
-    [bridge, publishRegistry, s.saveFailed]
+    [bridge, s.saveFailed]
   )
 
   const setLaunchMode = useCallback(
@@ -536,7 +528,7 @@ export function ConnectionsRegistrySection({
         setLaunchModeBusy(false)
       }
     },
-    [bridge, publishRegistry, s.saveFailed]
+    [bridge, s.saveFailed]
   )
 
   const test = useCallback(

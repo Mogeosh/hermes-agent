@@ -157,6 +157,37 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('connection registry cache', () => {
+  it('does not resurrect rows when an older list call settles after a refresh or a write', async () => {
+    const slow = deferred<DesktopConnectionsRegistry>()
+    const removed = { ...registry, connections: [] }
+    list.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(removed)
+    const original = refreshConnectionsRegistry()
+
+    expect(await refreshConnectionsRegistry()).toEqual(removed)
+    slow.resolve(registry)
+    expect(await original).toEqual(removed)
+    expect($connectionsRegistry.get()).toEqual(removed)
+
+    const next = deferred<DesktopConnectionsRegistry>()
+    list.mockReturnValueOnce(next.promise)
+    const pending = refreshConnectionsRegistry()
+    setConnectionsRegistry(registry)
+    next.resolve(removed)
+    expect(await pending).toEqual(registry)
+    expect($connectionsRegistry.get()).toEqual(registry)
+  })
+
+  it('keeps a successful read eligible when a newer request fails', async () => {
+    const slow = deferred<DesktopConnectionsRegistry>()
+    list.mockReturnValueOnce(slow.promise).mockRejectedValueOnce(new Error('unavailable'))
+    const original = refreshConnectionsRegistry()
+
+    await expect(refreshConnectionsRegistry()).rejects.toThrow('unavailable')
+    slow.resolve(registry)
+    expect(await original).toEqual(registry)
+    expect($connectionsRegistry.get()).toEqual(registry)
+  })
+
   it('loads only Electron local registry state', async () => {
     await refreshConnectionsRegistry()
 

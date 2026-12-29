@@ -280,25 +280,50 @@ function undoDraftRehome(rehome: DraftRehome): void {
   rehome.undoneAs = currentNewChatIntent()
 }
 
+// An ordinary refresh can fail, so only a published result supersedes another read.
+// A change notification is stronger: even reads started outside the panel are stale.
+let registrySequence = 0
+let publishedSequence = 0
+let invalidThrough = 0
+
+export function invalidateConnectionReads(): void {
+  invalidThrough = registrySequence
+}
+
 export function setConnectionsRegistry(registry: DesktopConnectionsRegistry): void {
+  publishedSequence = ++registrySequence
   $connectionsRegistry.set(registry)
 }
 
 /** Refresh the renderer cache from Electron's local registry. No backend is contacted. */
-export async function refreshConnectionsRegistry(): Promise<DesktopConnectionsRegistry | null> {
+export async function refreshConnectionsRegistry(signal?: AbortSignal): Promise<DesktopConnectionsRegistry | null> {
   const bridge = window.hermesDesktop?.connections
 
-  if (!bridge) {
+  if (!bridge || signal?.aborted) {
     return null
   }
 
+  const sequence = ++registrySequence
   const registry = await withTimeout(
     bridge.list(),
     REGISTRY_READ_TIMEOUT_MS,
     'Timed out reading the connection registry'
   )
 
-  setConnectionsRegistry(registry)
+  if (signal?.aborted || bridge !== window.hermesDesktop?.connections) {
+    return null
+  }
+
+  if (sequence <= invalidThrough && publishedSequence <= invalidThrough) {
+    return null
+  }
+
+  if (sequence < publishedSequence) {
+    return $connectionsRegistry.get()
+  }
+
+  publishedSequence = sequence
+  $connectionsRegistry.set(registry)
 
   return registry
 }
